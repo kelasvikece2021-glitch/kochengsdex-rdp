@@ -1,10 +1,10 @@
 {
   "disk_total_bytes": 160939618304,
-  "metrics_at": "2026-12-25T12:57:03.1052353Z",
+  "metrics_at": "2026-12-25T12:57:24.5157723Z",
   "cpu_count": 4,
-  "cpu_load_percent": 0,
+  "cpu_load_percent": 1,
   "ram_total_bytes": 17174360064,
   "run_id": "51746452166",
-  "ram_free_bytes": 13509242880,
+  "ram_free_bytes": 13515440128,
   "disk_free_bytes": 20716896256
 }
