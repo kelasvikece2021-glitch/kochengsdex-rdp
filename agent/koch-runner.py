@@ -225,9 +225,55 @@ def _detect_entry_in(
 
 
 class PanelHttpError(RuntimeError):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, payload: dict | None = None):
         super().__init__(message)
         self.status = status
+        self.payload = payload if isinstance(payload, dict) else None
+
+
+def _panel_http_error_message(prefix: str, exc: urllib.error.HTTPError) -> tuple[str, dict | None]:
+    raw = ""
+    try:
+        raw = exc.read(8192).decode("utf-8", "replace").strip()
+    except Exception:
+        pass
+    parsed = None
+    if raw:
+        try:
+            candidate = json.loads(raw)
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except ValueError:
+            parsed = None
+    if parsed is not None:
+        parts = []
+        err = str(parsed.get("error") or "").strip()
+        if err:
+            parts.append(err[:500])
+        for key in ("stage", "revision", "current"):
+            value = parsed.get(key)
+            if value not in (None, ""):
+                parts.append(f"{key}={str(value)[:128]}")
+        path = parsed.get("path")
+        if path:
+            parts.append(f"path={str(path)[:240]}")
+        missing = parsed.get("missing")
+        if isinstance(missing, list) and missing:
+            shown = ", ".join(str(item)[:240] for item in missing[:5])
+            count = parsed.get("missing_count")
+            extra = ""
+            if isinstance(count, int) and count > 5:
+                extra = f" (+{count - 5} lainnya)"
+            elif len(missing) > 5:
+                extra = f" (+{len(missing) - 5} lainnya)"
+            parts.append(f"missing={shown}{extra}")
+        elif parsed.get("missing_count"):
+            parts.append(f"missing_count={parsed['missing_count']}")
+        detail = "; ".join(parts) if parts else " ".join(raw.split())[:500]
+    else:
+        detail = " ".join(raw.split())[:500]
+    message = f"{prefix}: {detail}" if detail else prefix
+    return message, parsed
 
 
 def detect_package_manager(project_dir: Path) -> tuple[str, str | None]:
@@ -692,10 +738,56 @@ _STAGING_DIR_PREFIXES = (
     ".venv.restore-",
     ".venv.tmp-",
     ".venv.old-",
+    ".node_modules.failed-",
     ".node_modules.restore-",
     ".node_modules.tmp-",
     ".node_modules.old-",
+    ".fm-",
+    ".koch-conflict-tmp",
+    ".koch-conflict-",
 )
+_RUNTIME_TRANSIENT_PARTS = _REGENERABLE_DIRS | {
+    ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache",
+}
+_RUNTIME_ASSET_DIRS = {
+    "assets", "asset", "static", "public", "game", "games", "locale", "locales",
+    "i18n", "icons", "fonts", "rich", "plugins", "themes", "lib", "libs", "library",
+    "src", "source", "vendor", "modules",
+}
+_RUNTIME_STATE_JSON_DIRS = {
+    "database", "databases", "db", "state", "states", "storage", "store",
+    "creds", "credentials",
+}
+_RUNTIME_STATE_JSON_MARKERS = {
+    "db", "database", "state", "store", "storage", "ledger", "balance", "balances",
+    "account", "accounts", "user", "users", "session", "sessions", "auth", "cred",
+    "creds", "credentials", "ticket", "tickets", "limit", "limits", "subscriber",
+    "subscribers", "pairing", "premium", "owner", "blacklist", "whitelist", "afk",
+    "settings", "language", "languages", "translation", "translations",
+}
+_RUNTIME_SESSION_DIRS = {
+    ".wwebjs_auth", ".wwebjs_store", "auth_info", "auth_info_baileys",
+    "auth_state", "auth-state", ".auth", "auth", "session", "sessions",
+    ".session", ".sessions", "credentials", ".credentials", "creds",
+    "state", "states", ".state", ".states",
+}
+_RUNTIME_DB_EXT = (".db", ".db3", ".sqlite", ".sqlite3")
+_RUNTIME_SCRIPT_SUFFIXES = (".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".sh", ".ps1", ".bat")
+_PROTECTED_RUNTIME_ROLES = frozenset({"sqlite", "session", "state"})
+_RUNTIME_PREFIX = "persistent-data/kochengsdex-data/bot-project/"
+_RUNTIME_SIDECAR = "persistent-data/__koch_runtime.json"
+_RUNTIME_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def _runtime_rel_parts(rel):
+    text = str(rel or "").replace("\\", "/")
+    if not text or text.startswith("/") or ":" in text or "\\" in text:
+        raise RuntimeError("Entri database tidak aman.")
+    parts = text.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise RuntimeError("Entri database tidak aman.")
+    return parts
 
 
 def _is_staging_dir_name(name: str) -> bool:
@@ -781,38 +873,70 @@ def _is_under_creds_dir(rel_posix: str, creds_dirs: set[str] | None) -> bool:
     return any("/".join(parts[:end]) in creds_dirs for end in range(1, len(parts)))
 
 
+def _is_creds_related(rel_posix: str, creds_dirs: set[str] | None) -> bool:
+    leaf = str(rel_posix or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return leaf == "creds.json" or _is_under_creds_dir(rel_posix, creds_dirs)
+
+
+def _is_runtime_transient_path(rel_posix: str) -> bool:
+    parts = [p.lower() for p in str(rel_posix or '').replace('\\', '/').split('/') if p and p != '.']
+    return any(p in _RUNTIME_TRANSIENT_PARTS or p.startswith(_STAGING_DIR_PREFIXES) for p in parts)
+
+
+def _runtime_path_role(rel_posix: str, creds_dirs: set[str] | None = None, *,
+                       sqlite: bool = False) -> str:
+    """Peran path runtime, selaras dengan panel backup_inventory.runtime_role.
+
+    Hanya sqlite/session/state yang wajib dilindungi. JSON aset statis
+    project (game/, lib/, library/, src/, assets/, ...) adalah file project
+    biasa yang disinkronkan lewat manifest/delta, bukan database runtime.
+    """
+    text = str(rel_posix or '').replace('\\', '/')
+    parts = [p for p in text.split('/') if p and p != '.']
+    if not parts or _is_runtime_transient_path(text):
+        return 'transient'
+    leaf = parts[-1].lower()
+    lowered = [p.lower() for p in parts[:-1]]
+    suffix = Path(leaf).suffix
+    if leaf == 'creds.json' or leaf.endswith(('.session', '.session-journal')):
+        return 'session'
+    if _is_under_creds_dir(text, creds_dirs):
+        return 'session'
+    if suffix in _RUNTIME_SCRIPT_SUFFIXES:
+        return 'asset'
+    if sqlite or suffix in _RUNTIME_DB_EXT:
+        return 'sqlite'
+    if any(p in _RUNTIME_ASSET_DIRS for p in lowered):
+        return 'asset'
+    if any(p in _RUNTIME_SESSION_DIRS for p in lowered):
+        return 'session'
+    if suffix in ('.jsonl', '.ndjson', '.ldb', '.rdb', '.dbm', '.mdb'):
+        return 'state'
+    if suffix == '.json':
+        if any(p in _RUNTIME_STATE_JSON_DIRS for p in lowered):
+            return 'state'
+        stem = Path(leaf).stem
+        tokens = set(stem.replace('.', '-').replace('_', '-').split('-'))
+        if tokens & _RUNTIME_STATE_JSON_MARKERS:
+            return 'state'
+        return 'asset'
+    return 'asset'
+
+
 def _is_runtime_state_path(rel_posix: str, creds_dirs: set[str] | None = None) -> bool:
-    parts = [p for p in rel_posix.replace("\\", "/").split("/") if p and p != "."]
-    if not parts or any(p.lower() in _REGENERABLE_DIRS for p in parts):
-        return False
-    # Modul seperti auth/login.py atau state/store.js tetap source, bukan kunci sesi.
-    if parts[-1].lower().endswith(('.py', '.pyw', '.js', '.mjs', '.cjs', '.ts', '.jsx', '.tsx', '.sh')):
-        return False
-    # Folder berisi creds.json (nama bebas) adalah direktori sesi: seluruh
-    # isinya (app-state-sync-key/pre-key/sender-key/dst.) state runtime.
-    if _is_under_creds_dir(rel_posix, creds_dirs):
-        return True
-    if any(p.lower() in _RUNTIME_STATE_DIRS for p in parts):
-        return True
-    name = parts[-1].lower()
-    if _runtime_database_name(name):
-        return True
-    if name == "creds.json":
-        return True
-    # File pendamping SQLite WAL: transaksi terbaru bisa hanya ada di
-    # -wal sampai checkpoint; membawanya bersama .db adalah syarat data
-    # tidak hilang saat sesi berganti (tanpa -wal/-shm, restore membaca
-    # .db lama dan user/data terakhir tampak lenyap).
-    if name.endswith(("-wal", "-shm", "-journal")):
-        return True
-    return name.endswith(_RUNTIME_STATE_SUFFIXES + ('.session', '.db3'))
+    """True untuk state runtime yang dipertahankan melewati deploy/delta.
+
+    Nama folder sesi tetap universal (folder berisi creds.json, auth/,
+    credentials/, ...) dan file DB/script state; JSON aset statis bukan
+    state runtime.
+    """
+    return _runtime_path_role(rel_posix, creds_dirs) in _PROTECTED_RUNTIME_ROLES
 
 
 def _runtime_database_name(name):
-    name = name.lower()
-    return (name.endswith(('.db','.db3','.sqlite','.sqlite3','.json','.jsonl','.ndjson','.ldb','.rdb','.dbm','.mdb'))
-            and name not in ('package.json','package-lock.json','npm-shrinkwrap.json','tsconfig.json','jsconfig.json',
-                             'creds.json','am_session.json','amprem2_session.json'))
+    # Kompatibilitas helper lama: nama file database/state JSON yang dikenal.
+    role = _runtime_path_role(str(name or ''))
+    return role in _PROTECTED_RUNTIME_ROLES
 
 
 def _sqlite_header(path: Path) -> bool:
@@ -1392,12 +1516,8 @@ class PanelClient:
                 raw = response.read().decode("utf-8", "replace")
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
-            snippet = ""
-            try:
-                snippet = exc.read().decode("utf-8", "replace")[:200]
-            except Exception:
-                pass
-            raise PanelHttpError(exc.code, f"Panel HTTP {exc.code} pada {path}: {snippet}") from exc
+            message, payload = _panel_http_error_message(f"Panel HTTP {exc.code} pada {path}", exc)
+            raise PanelHttpError(exc.code, message, payload) from exc
         except urllib.error.URLError as exc:
             raise PanelHttpError(0, f"Koneksi panel gagal pada {path}: {exc.reason}") from exc
 
@@ -1423,7 +1543,8 @@ class PanelClient:
         try:
             response_ctx = urllib.request.urlopen(request, timeout=300)
         except urllib.error.HTTPError as exc:
-            raise PanelHttpError(exc.code, f"Panel HTTP {exc.code} saat mengunduh {path}.") from exc
+            message, payload = _panel_http_error_message(f"Panel HTTP {exc.code} saat mengunduh {path}", exc)
+            raise PanelHttpError(exc.code, message, payload) from exc
         except urllib.error.URLError as exc:
             raise PanelHttpError(0, f"Koneksi panel gagal saat mengunduh {path}: {exc.reason}") from exc
         with response_ctx as response, dest.open("wb") as out:
@@ -1450,12 +1571,8 @@ class PanelClient:
                 raw = response.read().decode("utf-8", "replace")
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
-            snippet = ""
-            try:
-                snippet = exc.read().decode("utf-8", "replace")[:200]
-            except Exception:
-                pass
-            raise PanelHttpError(exc.code, f"Panel HTTP {exc.code} pada {url_path}: {snippet}") from exc
+            message, payload = _panel_http_error_message(f"Panel HTTP {exc.code} pada {url_path}", exc)
+            raise PanelHttpError(exc.code, message, payload) from exc
         except urllib.error.URLError as exc:
             raise PanelHttpError(0, f"Koneksi panel gagal pada {url_path}: {exc.reason}") from exc
 
@@ -1474,12 +1591,8 @@ class PanelClient:
                     raw = response.read().decode("utf-8", "replace")
                     return json.loads(raw) if raw else {}
             except urllib.error.HTTPError as exc:
-                snippet = ""
-                try:
-                    snippet = exc.read().decode("utf-8", "replace")[:200]
-                except Exception:
-                    pass
-                raise PanelHttpError(exc.code, f"Panel HTTP {exc.code} saat mengunggah {url_path}: {snippet}") from exc
+                message, payload = _panel_http_error_message(f"Panel HTTP {exc.code} saat mengunggah {url_path}", exc)
+                raise PanelHttpError(exc.code, message, payload) from exc
             except urllib.error.URLError as exc:
                 raise PanelHttpError(0, f"Koneksi panel gagal saat mengunggah {url_path}: {exc.reason}") from exc
 
@@ -1503,12 +1616,8 @@ class PanelClient:
                     raw = response.read().decode("utf-8", "replace")
                     return json.loads(raw) if raw else {}
             except urllib.error.HTTPError as exc:
-                snippet = ""
-                try:
-                    snippet = exc.read().decode("utf-8", "replace")[:200]
-                except Exception:
-                    pass
-                raise PanelHttpError(exc.code, f"Panel HTTP {exc.code} saat mengirim delta project: {snippet}") from exc
+                message, payload = _panel_http_error_message(f"Panel HTTP {exc.code} saat mengirim delta project", exc)
+                raise PanelHttpError(exc.code, message, payload) from exc
             except urllib.error.URLError as exc:
                 raise PanelHttpError(0, f"Koneksi panel gagal saat mengirim delta project: {exc.reason}") from exc
 
@@ -1522,7 +1631,8 @@ class PanelClient:
         try:
             response_ctx = urllib.request.urlopen(request, timeout=600)
         except urllib.error.HTTPError as exc:
-            raise PanelHttpError(exc.code, f"Panel HTTP {exc.code} saat mengunduh {url_path}.") from exc
+            message, payload = _panel_http_error_message(f"Panel HTTP {exc.code} saat mengunduh {url_path}", exc)
+            raise PanelHttpError(exc.code, message, payload) from exc
         except urllib.error.URLError as exc:
             raise PanelHttpError(0, f"Koneksi panel gagal saat mengunduh {url_path}: {exc.reason}") from exc
         done = 0
@@ -1700,6 +1810,7 @@ class KochRunner:
         self._runtime_revision = None
         self._runtime_fingerprint = None
         self._runtime_files = {}
+        self._runtime_protected_rels = None
         self._exit_reason = "shutdown"
         self._auto_start_done = False
         self._auto_start_attempts = 0
@@ -2335,24 +2446,149 @@ class KochRunner:
             pass
 
     def _runtime_files_from_archive(self, archive):
-        prefix = 'persistent-data/kochengsdex-data/bot-project/'
+        prefix = _RUNTIME_PREFIX
+        sidecar = _RUNTIME_SIDECAR
         with zipfile.ZipFile(archive) as z:
-            sidecar = 'persistent-data/__koch_runtime.json'
             if sidecar in z.namelist():
                 data = json.loads(z.read(sidecar))
-                return {str(k): {'seq': int(v.get('seq') or 0), 'digest': str(v.get('digest') or '')}
-                        for k, v in (data.get('files') or {}).items()}
+                files = data.get('files') if isinstance(data, dict) else None
+                if not isinstance(files, dict):
+                    raise ValueError('Manifest revisi runtime tidak valid.')
+                result = {}
+                for key, value in files.items():
+                    if not isinstance(value, dict):
+                        raise ValueError('Manifest revisi runtime tidak valid.')
+                    meta = {
+                        'seq': int(value.get('seq') or 0),
+                        'digest': str(value.get('digest') or ''),
+                    }
+                    role = str(value.get('role') or '').lower()
+                    if role in {'sqlite', 'session', 'state', 'asset', 'transient'}:
+                        meta['role'] = role
+                    result[str(key)] = meta
+                return result
             result = {}
             with tempfile.TemporaryDirectory(prefix='koch-runtime-legacy-') as tmp:
                 for info in z.infolist():
+                    if info.is_dir() or info.filename == sidecar:
+                        continue
                     if not info.filename.startswith(prefix):
                         continue
-                    rel = info.filename.removeprefix(prefix)
+                    rel = info.filename[len(prefix):]
                     tmp_path = Path(tmp) / 'entry'
                     with z.open(info) as src, tmp_path.open('wb') as out:
                         shutil.copyfileobj(src, out)
-                    result[rel] = {'seq': 1, 'digest': _runtime_entry_digest(tmp_path, _sqlite_header(tmp_path))}
+                    sqlite = _sqlite_header(tmp_path)
+                    result[rel] = {
+                        'seq': 1,
+                        'digest': _runtime_entry_digest(tmp_path, sqlite),
+                    }
             return result
+
+    def _manifest_protected_rels(self) -> set[str]:
+        manifest = self._runtime_files or {}
+        rels = []
+        for rel in manifest:
+            try:
+                _runtime_rel_parts(rel)
+            except RuntimeError:
+                continue
+            rels.append(rel)
+        creds_dirs = _creds_dirs_from_relpaths(rels)
+        protected: set[str] = set()
+        known_roles = {'sqlite', 'session', 'state', 'asset', 'transient'}
+        for rel in rels:
+            meta = manifest.get(rel) or {}
+            role = str(meta.get('role') or '').lower()
+            if role not in known_roles:
+                role = _runtime_path_role(rel, creds_dirs)
+            if role in _PROTECTED_RUNTIME_ROLES:
+                protected.add(rel)
+        return protected
+
+    @staticmethod
+    def _runtime_zip_entry_sqlite(z, info) -> bool:
+        if int(info.file_size or 0) < len(_SQLITE_MAGIC):
+            return False
+        try:
+            with z.open(info) as stream:
+                return stream.read(len(_SQLITE_MAGIC)) == _SQLITE_MAGIC
+        except Exception:
+            return False
+
+    def _runtime_archive_protected(self, z, files_map):
+        raw_entries = []
+        sidecars = {}
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename
+            if name == _RUNTIME_SIDECAR:
+                continue
+            if not name.startswith(_RUNTIME_PREFIX):
+                raise RuntimeError('Entri database tidak aman.')
+            rel = name[len(_RUNTIME_PREFIX):]
+            parts = _runtime_rel_parts(rel)
+            leaf = parts[-1].lower()
+            if leaf.endswith(_RUNTIME_SIDECAR_SUFFIXES):
+                sidecars[rel] = info
+                continue
+            raw_entries.append((rel, info, parts))
+        creds_dirs = _creds_dirs_from_relpaths([rel for rel, _, _ in raw_entries])
+        protected = {}
+        for rel, info, parts in raw_entries:
+            sqlite = parts[-1].lower().endswith(_RUNTIME_DB_EXT) or self._runtime_zip_entry_sqlite(z, info)
+            role = _runtime_path_role(rel, creds_dirs, sqlite=sqlite)
+            if role in _PROTECTED_RUNTIME_ROLES:
+                protected[rel] = (info, sqlite, role)
+        return protected, sidecars
+
+    def _runtime_restore_entry(self, z, info, rel, sqlite, sidecars, files_map,
+                               target_root, workdir):
+        meta = files_map.get(rel)
+        if not isinstance(meta, dict):
+            raise RuntimeError(f'Manifest database tidak memuat {rel}.')
+        raw_path = workdir / ('entry-' + uuid.uuid4().hex)
+        with z.open(info) as src, raw_path.open('wb') as out:
+            shutil.copyfileobj(src, out, 1024 * 1024)
+        if not raw_path.stat().st_size:
+            raise RuntimeError('Database hasil restore kosong.')
+        if _runtime_entry_digest(raw_path, sqlite) != meta.get('digest'):
+            raise RuntimeError(f'Digest database tidak cocok: {rel}')
+        dest = target_root.joinpath(*rel.split('/'))
+        if target_root.resolve() not in dest.resolve().parents:
+            raise RuntimeError('Entri database tidak aman.')
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if sqlite:
+            side_root = workdir / ('side-' + uuid.uuid4().hex)
+            side_root.mkdir()
+            main = side_root / Path(rel).name
+            os.replace(raw_path, main)
+            for suffix in _RUNTIME_SIDECAR_SUFFIXES:
+                side_info = sidecars.get(rel + suffix)
+                if side_info is None:
+                    continue
+                side_path = workdir / ('sidecar-' + uuid.uuid4().hex)
+                with z.open(side_info) as src, side_path.open('wb') as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                side_meta = files_map.get(rel + suffix)
+                if isinstance(side_meta, dict):
+                    if _runtime_entry_digest(side_path, False) != side_meta.get('digest'):
+                        raise RuntimeError(f'Digest database tidak cocok: {rel}{suffix}')
+                shutil.move(str(side_path), str(main) + suffix)
+            _snapshot_database(main, dest)
+            return
+        temp_dest = dest.parent / ('.restore-' + uuid.uuid4().hex + '.tmp')
+        try:
+            shutil.copyfile(raw_path, temp_dest)
+            if _runner_sha256(temp_dest) != meta.get('digest'):
+                raise RuntimeError(f'Digest database tidak cocok: {rel}')
+            os.replace(temp_dest, dest)
+        finally:
+            try:
+                temp_dest.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _load_runtime_manifest(self, project, revision):
         if not revision or revision == 'new':
@@ -2383,49 +2619,124 @@ class KochRunner:
         self._save_runtime(skip_if_empty=True)
         return True
 
+    def _collect_runtime_sources(self):
+        root = self.project_dir.resolve()
+        if not root.is_dir():
+            raise RuntimeError('Workspace database tidak tersedia.')
+        protected_manifest = self._manifest_protected_rels() if self._runtime_revision != 'new' else set()
+        creds_dirs = _find_creds_dirs(root)
+        sources = {}
+        fingerprint = {}
+        def incomplete(exc):
+            raise RuntimeError('Pemindaian database tidak lengkap.') from exc
+        for directory, dirs, files in os.walk(root, onerror=incomplete):
+            dirs[:] = [
+                d for d in dirs
+                if d.lower() not in _REGENERABLE_DIRS and not _is_staging_dir_name(d)
+                and not (Path(directory) / d).is_symlink() and not d.startswith('.fm-')
+            ]
+            for name in files:
+                path = Path(directory) / name
+                if path.is_symlink():
+                    continue
+                rel = path.relative_to(root).as_posix()
+                if _is_runtime_transient_path(rel):
+                    continue
+                if name.lower().endswith(_RUNTIME_SIDECAR_SUFFIXES):
+                    continue
+                if root not in path.resolve().parents:
+                    continue
+                sqlite = _sqlite_header(path)
+                role = _runtime_path_role(rel, creds_dirs, sqlite=sqlite)
+                if role not in _PROTECTED_RUNTIME_ROLES:
+                    continue
+                if _is_creds_related(rel, creds_dirs) and rel not in protected_manifest:
+                    continue
+                stat = path.stat()
+                wal = Path(str(path) + '-wal')
+                extra = wal.stat() if sqlite and wal.is_file() else None
+                fingerprint[rel] = (
+                    stat.st_mtime_ns, stat.st_size,
+                    extra and extra.st_mtime_ns, extra and extra.st_size,
+                )
+                sources[rel] = (path, sqlite, role)
+        return sources, fingerprint
+
+    def _recover_runtime_entries(self, root: Path, missing) -> None:
+        project = self._runtime_project
+        revision = self._runtime_revision
+        if not project or not revision or revision == 'new':
+            raise RuntimeError('Database lokal hilang. Versi VPS dipertahankan.')
+        with tempfile.TemporaryDirectory(dir=root.parent, prefix='.runtime-recover-') as tmp:
+            tmp_path = Path(tmp)
+            archive = tmp_path / 'runtime.zip'
+            self.panel.download_to(self._state_url(project, revision), archive)
+            with zipfile.ZipFile(archive) as z:
+                actual = (
+                    hashlib.sha256(z.read(_RUNTIME_SIDECAR)).hexdigest()
+                    if _RUNTIME_SIDECAR in z.namelist() else _runner_sha256(archive)
+                )
+                if actual != revision:
+                    raise RuntimeError('Checksum database VPS tidak cocok.')
+                files_map = self._runtime_files_from_archive(archive)
+                protected, sidecars = self._runtime_archive_protected(z, files_map)
+                restored = []
+                for rel in sorted(set(missing)):
+                    entry = protected.get(rel)
+                    if entry is None:
+                        continue
+                    info, sqlite, _role = entry
+                    self._runtime_restore_entry(
+                        z, info, rel, sqlite, sidecars, files_map, root, tmp_path
+                    )
+                    restored.append(rel)
+                for rel, (info, sqlite, role) in protected.items():
+                    meta = files_map.get(rel) or {}
+                    self._runtime_files[rel] = {
+                        'seq': int(meta.get('seq') or 0),
+                        'digest': str(meta.get('digest') or ''),
+                        'role': role,
+                    }
+                if restored:
+                    shown = ', '.join(restored[:5])
+                    if len(restored) > 5:
+                        shown += f' (+{len(restored) - 5} lainnya)'
+                    self.emit(f"State database dipulihkan dari arsip VPS: {shown}.")
+
     def _save_runtime(self, force=False, skip_if_empty=False):
-        import zipfile
         with self._runtime_lock:
             if not self._runtime_project or not self._runtime_revision:
                 return
             root = self.project_dir.resolve()
-            if not root.is_dir():
-                raise RuntimeError('Workspace database tidak tersedia.')
-            sources = {}
-            fingerprint = {}
-            creds = _find_creds_dirs(root)
-            def incomplete(exc):
-                raise RuntimeError('Pemindaian database tidak lengkap.') from exc
-            for directory, dirs, files in os.walk(root, onerror=incomplete):
-                dirs[:] = [d for d in dirs if d.lower() not in _REGENERABLE_DIRS and not _is_staging_dir_name(d)
-                           and not (Path(directory)/d).is_symlink() and not d.startswith('.fm-')]
-                for name in files:
-                    path = Path(directory) / name
-                    rel = path.relative_to(root).as_posix()
-                    if (name.lower().endswith(('-wal','-shm','-journal')) or path.is_symlink()
-                            or root not in path.resolve().parents or _is_under_creds_dir(rel,creds)):
-                        continue
-                    sqlite = _sqlite_header(path)
-                    if not sqlite and not _runtime_database_name(name):
-                        continue
-                    stat = path.stat()
-                    wal = Path(str(path)+'-wal')
-                    extra = wal.stat() if sqlite and wal.is_file() else None
-                    fingerprint[rel] = (stat.st_mtime_ns,stat.st_size,extra and extra.st_mtime_ns,extra and extra.st_size)
-                    sources[rel] = (path,sqlite)
+            sources, fingerprint = self._collect_runtime_sources()
+            if not sources and skip_if_empty:
+                return
+            expected = self._manifest_protected_rels() if self._runtime_revision != 'new' else set()
+            missing = sorted(expected - set(sources))
+            if missing and self._runtime_revision != 'new':
+                self._recover_runtime_entries(root, missing)
+                sources, fingerprint = self._collect_runtime_sources()
+                missing = sorted(expected - set(sources))
             if not sources:
-                if self._runtime_revision != 'new' and not skip_if_empty:
+                if self._runtime_revision != 'new' and expected:
                     raise RuntimeError('Database lokal hilang. Versi VPS dipertahankan.')
                 return
+            if missing and self._runtime_revision != 'new':
+                shown = ', '.join(missing[:5])
+                if len(missing) > 5:
+                    shown += f' (+{len(missing) - 5} lainnya)'
+                raise RuntimeError(
+                    f'Database lokal hilang dari workspace dan arsip VPS: {shown}. Versi VPS dipertahankan.'
+                )
             if not force and fingerprint == self._runtime_fingerprint:
                 return
-            with tempfile.TemporaryDirectory(dir=root.parent,prefix='.runtime-save-') as tmp:
-                archive = Path(tmp)/'runtime.zip'
-                snapdir = Path(tmp)/'snapshots'
+            with tempfile.TemporaryDirectory(dir=root.parent, prefix='.runtime-save-') as tmp:
+                archive = Path(tmp) / 'runtime.zip'
+                snapdir = Path(tmp) / 'snapshots'
                 snapdir.mkdir()
                 entries = {}
                 staged = []
-                for index, (rel, (path, sqlite)) in enumerate(sorted(sources.items())):
+                for index, (rel, (path, sqlite, role)) in enumerate(sorted(sources.items())):
                     snapshot = snapdir / str(index)
                     if sqlite:
                         if not path.stat().st_size or not _sqlite_header(path):
@@ -2442,16 +2753,21 @@ class KochRunner:
                     seq = int(prior.get('seq') or 0)
                     if prior.get('digest') != digest:
                         seq += 1
-                    entries[rel] = {'seq': seq, 'digest': digest}
+                    entries[rel] = {'seq': seq, 'digest': digest, 'role': role}
                     staged.append((rel, snapshot))
-                manifest_bytes = json.dumps({'format': 'koch-runtime-v1', 'files': entries},
-                                            sort_keys=True, separators=(',', ':')).encode()
+                manifest_bytes = json.dumps(
+                    {'format': 'koch-runtime-v1', 'files': entries},
+                    sort_keys=True, separators=(',', ':'),
+                ).encode()
                 with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=2) as z:
-                    z.writestr('persistent-data/__koch_runtime.json', manifest_bytes)
+                    z.writestr(_RUNTIME_SIDECAR, manifest_bytes)
                     for rel, snapshot in staged:
-                        z.write(snapshot, 'persistent-data/kochengsdex-data/bot-project/' + rel)
+                        z.write(snapshot, _RUNTIME_PREFIX + rel)
                 digest = hashlib.sha256(manifest_bytes).hexdigest()
-                response = self.panel.upload_file(self._state_url(self._runtime_project, self._runtime_revision), archive, timeout=90)
+                response = self.panel.upload_file(
+                    self._state_url(self._runtime_project, self._runtime_revision),
+                    archive, timeout=90,
+                )
                 if not response.get('ok') or response.get('revision') != digest:
                     raise RuntimeError('VPS belum mengonfirmasi database.')
                 self._runtime_revision = digest
@@ -2460,46 +2776,36 @@ class KochRunner:
                 self._write_runtime_marker()
 
     def _restore_runtime(self, staging, project, revision):
-        import zipfile
         if not revision or revision == 'new':
             return
         if not re.fullmatch('[a-f0-9]{64}', revision):
             raise RuntimeError('Revisi database tidak valid.')
-        prefix = 'persistent-data/kochengsdex-data/bot-project/'
-        sidecar = 'persistent-data/__koch_runtime.json'
         with tempfile.TemporaryDirectory(dir=staging.parent, prefix='.runtime-fetch-') as tmp:
-            archive = Path(tmp) / 'runtime.zip'
+            tmp_path = Path(tmp)
+            archive = tmp_path / 'runtime.zip'
             self.panel.download_to(self._state_url(project, revision), archive)
             with zipfile.ZipFile(archive) as z:
-                actual = hashlib.sha256(z.read(sidecar)).hexdigest() if sidecar in z.namelist() else _runner_sha256(archive)
+                actual = (
+                    hashlib.sha256(z.read(_RUNTIME_SIDECAR)).hexdigest()
+                    if _RUNTIME_SIDECAR in z.namelist() else _runner_sha256(archive)
+                )
                 if actual != revision:
                     raise RuntimeError('Checksum database VPS tidak cocok.')
                 files_map = self._runtime_files_from_archive(archive)
-                for info in z.infolist():
-                    if info.filename == sidecar:
-                        continue
-                    rel = info.filename.removeprefix(prefix)
-                    dest = staging / rel
-                    if (not info.filename.startswith(prefix) or not info.file_size or ':' in rel or '\\' in rel
-                            or '..' in rel.split('/') or staging.resolve() not in dest.resolve().parents):
-                        raise RuntimeError('Entri database tidak aman.')
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    incoming = Path(tmp) / 'incoming'
-                    with z.open(info) as src, incoming.open('wb') as out:
-                        shutil.copyfileobj(src, out)
-                    sqlite = _sqlite_header(incoming)
-                    expected = files_map.get(rel) or {}
-                    if _runtime_entry_digest(incoming, sqlite) != expected.get('digest'):
-                        raise RuntimeError(f'Digest database tidak cocok: {rel}')
-                    if sqlite:
-                        _snapshot_database(incoming, dest)
-                    elif _runtime_database_name(dest.name):
-                        os.replace(incoming, dest)
-                    else:
-                        raise RuntimeError('Format data runtime tidak didukung.')
-                    if not dest.stat().st_size:
-                        raise RuntimeError('Database hasil restore kosong.')
-                self._runtime_files = files_map
+                protected, sidecars = self._runtime_archive_protected(z, files_map)
+                restored = {}
+                for rel in sorted(protected):
+                    info, sqlite, role = protected[rel]
+                    self._runtime_restore_entry(
+                        z, info, rel, sqlite, sidecars, files_map, staging, tmp_path
+                    )
+                    meta = files_map.get(rel) or {}
+                    restored[rel] = {
+                        'seq': int(meta.get('seq') or 0),
+                        'digest': str(meta.get('digest') or ''),
+                        'role': role,
+                    }
+                self._runtime_files = restored
                 self._runtime_project, self._runtime_revision = project, revision
                 self._write_runtime_marker()
 
@@ -2773,6 +3079,8 @@ class KochRunner:
                 rel = source.relative_to(self.project_dir).as_posix()
                 if source.is_symlink() or self.project_dir.resolve() not in source.resolve().parents:
                     continue
+                if _is_runtime_transient_path(rel):
+                    continue
                 if name.lower().endswith(('-wal', '-shm', '-journal')):
                     main = source.with_name(name.rsplit('-', 1)[0])
                     if main.is_file() and _sqlite_header(main):
@@ -2820,6 +3128,8 @@ class KochRunner:
             if not parts or ".." in parts:
                 continue
             if any(p.lower() in _DELTA_EXCLUDE_DIRS or _is_staging_dir_name(p) for p in parts):
+                continue
+            if _is_runtime_transient_path(rel):
                 continue
             if entry.get('sqlite') or _is_runtime_state_path(rel, creds_dirs):
                 continue
