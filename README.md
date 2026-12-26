@@ -14,11 +14,53 @@ securely over Tailscale.
 Connection details are also committed to `connection.json` so the latest
 endpoint can be read without opening the log.
 
+## Provisioning
+
+Windows sessions provision Blender and Blender MCP only:
+
+- Blender 5.3.1 portable with the Mesa software OpenGL fallback.
+- Blender MCP server from `https://github.com/vinhelysia/blender-mcp`
+  (pinned revision) in `C:\blender-mcp-client`.
+- Blender Lab MCP extension enabled for the desktop user on
+  `127.0.0.1:9876`.
+- Python `mcp` package for the read-only `blender_get_objects_summary` check.
+
+OpenCode, Codex, MarkItDown and Sculta are not installed or configured by
+provisioning. Provisioning never removes user-installed applications or
+configuration.
+
+## GitHub account protection
+
+- Provisioning never logs out the desktop user, never deletes GitHub tokens,
+  Git configuration, SSH keys, `gh` configuration or Windows Credential Manager
+  entries, and never replaces the user's global Git identity or credential
+  helper.
+- The Blender MCP repository is a public HTTPS clone. Its git commands disable
+  interactive prompts and clear credential helpers, so no GitHub token or
+  personal account is required for Blender MCP.
+- Repository automation uses the ephemeral GitHub Actions token supplied by
+  `actions/checkout` only in the runner workspace, which is excluded from the
+  persistent archive and is destroyed with the runner.
+- Runner metrics commits are throttled to at most once every 15 minutes and are
+  not retried when GitHub returns a rate-limit or permission error.
+- One session belongs to one Kochengsdex user and one repository. No global
+  GitHub token is shared between RDP users.
+- Personal logins made manually inside the temporary Windows account use the
+  normal GitHub/Git credential tools and are not modified by provisioning.
+  The panel archive persists `.gitconfig`, `.git-credentials`, `.ssh/`,
+  `.config/git/` and `%APPDATA%\GitHub CLI\` for the owning Kochengsdex user,
+  so file-based Git/GitHub credentials survive a new session, extension,
+  logout, reboot and provisioning rerun. Windows Credential Manager entries
+  are DPAPI-bound to the ephemeral runner and cannot be migrated reliably;
+  re-authenticate tools that store secrets only in Windows Credential Manager
+  when a new session starts.
+
 ## Persistent data
 
 Work files in `C:\KochengsdexData`, Desktop, Documents, Downloads, Pictures,
-Music and Videos are saved as one zip archive in the Kochengsdex panel's
-private storage, not in this repository. The runner downloads the archive
+Music and Videos, plus the user's Git, SSH and `gh` configuration files, are
+saved as one zip archive in the Kochengsdex panel's private storage, not in
+this repository. The runner downloads the archive
 before the desktop is announced as ready and uploads a fresh snapshot during
 and at the end of the session through the authenticated panel agent API.
 

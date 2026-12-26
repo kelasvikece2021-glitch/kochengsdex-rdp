@@ -45,7 +45,7 @@ MCP stdio opsional (klien yang berjalan pada mesin Windows yang sama):
 
 Gunakan perintah terakhir sebagai proses stdio lokal pada klien MCP. Alat:
 blender_status dan render_test_cube. Tidak ada listener jaringan, akses shell,
-atau alat untuk menjalankan kode arbitrer melalui MCP. Klien OpenCode yang
+atau alat untuk menjalankan kode arbitrer melalui MCP. Klien MCP yang
 berjalan di HP/VPS tidak otomatis terhubung dengan proses lokal di Windows.
 
 Batas job workflow 360 menit termasuk provisioning. Waktu sesi tersisa

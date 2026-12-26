@@ -8,7 +8,6 @@ import re
 import shutil
 import site
 import socket
-import sysconfig
 import subprocess
 import sys
 import tempfile
@@ -26,7 +25,6 @@ SERVER = CLIENT / 'blender_mcp_server.py'
 LAB = graphics.ROOT / 'lab'
 PYTHON = str(Path(sys.executable).resolve())
 BASE = graphics.ROOT.parent / 'AI'
-BIN = BASE / 'bin'
 REPORT = Path(sys.argv[1])
 state = {'versions': {}, 'stage': 'runtime', 'attempt': int(sys.argv[2])}
 reason = 'runtime'
@@ -45,9 +43,9 @@ def publish(**fields):
     tmp.replace(REPORT)
 
 
-def run(*args, timeout=120, check=True):
+def run(*args, timeout=120, check=True, env=None):
     proc = subprocess.run([str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, encoding='utf-8', errors='replace', timeout=timeout)
+                          text=True, encoding='utf-8', errors='replace', timeout=timeout, env=env)
     if check and proc.returncode:
         print('Exit code:', proc.returncode)
         for category, pattern in [('disk', 'no space left|disk full|not enough space'),
@@ -82,16 +80,31 @@ def installed(name):
 
 def repository(path, url, revision):
     step('source')
+    # Public repositories must not use or prompt for the desktop user's
+    # GitHub credentials. Clear every credential helper for these git
+    # commands and disable interactive authentication.
+    env = os.environ.copy()
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env['GCM_INTERACTIVE'] = 'never'
+    env.pop('GIT_ASKPASS', None)
+    env.pop('SSH_ASKPASS', None)
+
     def git(*args):
-        return run('git', '-c', 'safe.directory=' + path.as_posix(), '-c', 'core.autocrlf=false', '-C', path, *args)
+        return run('git', '-c', 'credential.helper=', '-c', 'core.askPass=',
+                   '-c', 'safe.directory=' + path.as_posix(), '-c', 'core.autocrlf=false',
+                   '-C', path, *args, env=env)
     if not (path / '.git').exists():
         path.mkdir(parents=True, exist_ok=True)
         if any(path.iterdir()):
             raise RuntimeError('Unmanaged checkout')
         with tempfile.TemporaryDirectory(dir=path) as work:
             checkout = Path(work) / 'source'
-            run('git', '-c', 'core.autocrlf=false', 'clone', '--no-checkout', url, checkout, timeout=240)
-            run('git', '-c', 'core.autocrlf=false', '-C', checkout, 'checkout', '--detach', revision)
+            run('git', '-c', 'credential.helper=', '-c', 'core.askPass=',
+                '-c', 'core.autocrlf=false', 'clone', '--no-checkout', url, checkout,
+                timeout=240, env=env)
+            run('git', '-c', 'credential.helper=', '-c', 'core.askPass=',
+                '-c', 'core.autocrlf=false', '-C', checkout, 'checkout', '--detach', revision,
+                env=env)
             for item in checkout.iterdir():
                 item.rename(path / item.name)
     if git('remote', 'get-url', 'origin') != url or git('status', '--porcelain'):
@@ -123,18 +136,7 @@ def install_addon():
 
 def user_environment():
     import winreg
-    scripts = Path(sysconfig.get_path('scripts', 'nt_user'))
-    BIN.mkdir(parents=True, exist_ok=True)
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, 'Environment') as key:
-        try:
-            path = winreg.QueryValueEx(key, 'Path')[0]
-        except FileNotFoundError:
-            path = ''
-        for folder in (scripts, BIN):
-            if str(folder).lower() not in path.lower().split(';'):
-                path = str(folder) + ';' + path
-        winreg.SetValueEx(key, 'Path', 0, winreg.REG_EXPAND_SZ, path)
-        os.environ['PATH'] = str(BIN) + ';' + str(scripts) + ';' + os.environ['PATH']
         try:
             existing = winreg.QueryValueEx(key, 'BLENDER_BINARY')[0]
         except FileNotFoundError:
@@ -148,76 +150,34 @@ def cli(*args, check=True):
 
 
 def configure():
-    step('codex')
-    command = [PYTHON, str(SERVER)]
-    raw = cli('codex', 'mcp', 'get', 'blender', '--json', check=False)
-    if not raw:
-        config = Path(os.getenv('CODEX_HOME', Path.home() / '.codex')) / 'config.toml'
-        if config.exists() and 'blender' in tomllib.loads(config.read_text(encoding='utf-8-sig')).get('mcp_servers', {}):
-            step('conflict')
-            raise ValueError('Codex entry')
-        cli('codex', 'mcp', 'add', 'blender', '--', *command)
-        raw = cli('codex', 'mcp', 'get', 'blender', '--json')
-    entry = json.loads(raw)
-    transport = entry['transport']
-    if not entry['enabled'] or [transport['command'], *transport['args']] != command:
-        step('conflict')
-        raise ValueError('Codex command')
-    step('opencode')
-    def listing():
-        return re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', cli('opencode', 'mcp', 'list'))
-    import json5
-    config_dir = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'opencode'
-
-    def configured():
-        for filename in ('opencode.jsonc', 'opencode.json', 'config.json'):
-            path = config_dir / filename
-            if not path.exists():
-                continue
-            mcp = json5.loads(path.read_text(encoding='utf-8-sig')).get('mcp', {})
-            item = mcp.get('servers', {}).get('blender', mcp.get('blender'))
-            if item is not None:
-                if item.get('type') != 'local' or item.get('command') != command or item.get('disabled'):
-                    step('conflict')
-                    raise ValueError('Existing OpenCode entry')
-                return True
-        return False
-
-    if not configured():
-        cli('opencode', 'mcp', 'add', 'blender', '--global', '--', *command)
-    if not configured():
-        raise RuntimeError('OpenCode did not persist server')
-    for _ in range(15):
-        if re.search(r'\bblender\s+connected\b', listing(), re.I):
-            break
-        time.sleep(2)
-    else:
-        raise ValueError('OpenCode connection')
-    cli('opencode', 'service', 'stop', check=False)
-    return installed('mcp')
+    step('config')
+    graphics.check_file(SERVER, '9da83732d91514bdb61a1ad0583f50ec6a3d1eaec58b74451f880d767daeb57d')
+    manifest = (Path(os.environ['APPDATA']) / 'Blender Foundation/Blender/5.3/extensions/user_default/mcp'
+                / 'blender_manifest.toml')
+    if not manifest.is_file():
+        raise RuntimeError('Addon missing')
+    tomllib.loads(manifest.read_text(encoding='utf-8-sig'))
+    mcp_version = installed('mcp')
+    if not mcp_version.startswith('1.'):
+        raise RuntimeError('MCP package missing')
+    return mcp_version
 
 
 def main():
     os.environ['PATH'] = (HERE / 'machine-path.txt').read_text(encoding='utf-8') + ';' + os.environ['PATH']
     user_environment()
     step('network')
-    if not (BASE / 'all.ok').exists():
-        for host in ('github.com', 'pypi.org', 'projects.blender.org', 'registry.npmjs.org'):
-            with socket.create_connection((host, 443), 12):
-                pass
+    for host in ('github.com', 'pypi.org', 'projects.blender.org'):
+        with socket.create_connection((host, 443), 12):
+            pass
     step('disk')
     minimum = 4 if graphics.PORTABLE.exists() else 7
-    if graphics.PORTABLE.exists() and (BASE / 'all.ok').exists() and shutil.which('opencode'):
-        minimum = 1
     if shutil.disk_usage(BASE).free < minimum * 1024**3:
         raise OSError('Disk')
     step('runtime')
     if Path(cli('python', '-c', 'import sys;print(sys.executable)')).resolve() != Path(PYTHON):
         raise RuntimeError('Python PATH mismatch')
     versions = state['versions']
-    for name in ('node', 'npm'):
-        versions[name] = version(cli(name, '--version'))
-        print(name, versions[name])
     versions['runtime'] = platform.python_version()
     publish(stage='blender')
     step('install')
@@ -228,37 +188,10 @@ def main():
         raise RuntimeError('Missing verified graphics libraries')
     step('version')
     versions['blender'] = version(graphics.check_blender(exe))
-    publish(stage='codex')
-    versions['codex'] = version(cli('codex', '--version'))
     publish(stage='bridge')
     addon_version = install_addon()
-    if not installed('mcp').startswith('1.') or not installed('json5'):
-        pip_install('mcp>=1.30.0,<2', 'json5>=0.17.3,<1')
-    publish(stage='markitdown')
-    step('install')
-    required = ('markitdown', 'reportlab', 'python-docx', 'python-pptx', 'openpyxl')
-    if not ((BASE / 'all.ok').exists() and all(map(installed, required)) and shutil.which('markitdown')):
-        pip_install('markitdown[all]>=0.1.10,<0.2', 'python-docx>=1.2.0,<2', 'reportlab>=5.2.0,<6')
-    run(PYTHON, '-m', 'pip', 'check')
-    try:
-        checks.documents(step)
-    except Exception:
-        (BASE / 'all.ok').unlink(missing_ok=True)
-        raise
-    (BASE / 'all.ok').touch()
-    versions['markitdown'] = installed('markitdown')
-    publish(stage='opencode')
-    step('install')
-    managed = (BIN / 'opencode.cmd').is_file()
-    if not shutil.which('opencode') or (managed and not cli('opencode', '--version', check=False)):
-        with tempfile.TemporaryDirectory() as cache:
-            run('npm.cmd', 'install', '-g', '--prefix', BIN, '--cache', cache, '--no-audit', '--no-fund',
-                '--registry=https://registry.npmjs.org/', '--allow-scripts=@opencode/cli', '@opencode/cli@2.6.7', timeout=600)
-    step('version')
-    versions['opencode'] = version(cli('opencode', '--version'))
-    if not versions['opencode'].startswith('2.'):
-        raise RuntimeError('OpenCode V2 required')
-    publish(stage='bridge')
+    if not installed('mcp').startswith('1.'):
+        pip_install('mcp>=1.30.0,<2')
     checks.blender(exe, SERVER, step)
     versions['bridge'] = addon_version
     publish(stage='config')

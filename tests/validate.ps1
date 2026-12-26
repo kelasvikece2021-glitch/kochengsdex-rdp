@@ -152,6 +152,40 @@ if (-not (Test-Path $setupPath)) {
     Assert-True ($pin.Contains("ffmpeg-9.1-essentials_build.zip")) "FFmpeg pin URL (9.1 essentials) is consistent in setup.ps1 and koch-runner.py"
     Assert-True ($pin.Contains("b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd")) "FFmpeg pin SHA256 matches in setup.ps1 and koch-runner.py"
   }
+
+  # Rollback provisioning Blender saja: tidak ada otomatisasi OpenCode, Codex,
+  # MarkItDown, atau Sculta di jalur provisioning mana pun.
+  foreach ($file in @('scripts/setup.ps1','scripts/ai/provision.ps1','scripts/ai/desktop.py','scripts/ai/checks.py')) {
+    $fileText = Get-Content -Raw (Join-Path $root $file)
+    foreach ($forbidden in @('@openai/codex','opencode','markitdown','sculta')) {
+      Assert-True (-not ($fileText -match [regex]::Escape($forbidden))) "$file has no '$forbidden' provisioning automation"
+    }
+  }
+  $checksText = Get-Content -Raw (Join-Path $root 'scripts/ai/checks.py')
+  Assert-True ($checksText.Contains('blender_get_objects_summary')) "Blender MCP read-only check is retained"
+  $desktopText = Get-Content -Raw (Join-Path $root 'scripts/ai/desktop.py')
+  Assert-True ($desktopText.Contains('https://github.com/vinhelysia/blender-mcp.git')) "Blender MCP repository pin is retained"
+
+  # GitHub account protection: public clones must not use user credentials,
+  # metrics publishing must be throttled, and provisioning must not touch
+  # user Git/SSH/gh/Windows Credential Manager configuration.
+  Assert-True (-not ($setupText -match 'cmdkey')) "setup.ps1 does not touch Windows Credential Manager"
+  Assert-True (-not ($setupText -match 'git config --global')) "setup.ps1 does not change global Git configuration"
+  Assert-True (-not ($setupText -match 'gh auth logout')) "setup.ps1 does not log out GitHub CLI"
+  Assert-True (-not ($setupText -match '(?i)(Remove-Item|Move-Item|Set-Content|Clear-Content)[^\r\n]*\.ssh')) "setup.ps1 does not delete or rewrite SSH configuration"
+  Assert-True ($setupText.Contains('LastMetricsPublish')) "runner metrics publishing is throttled"
+  Assert-True ($setupText.Contains('MetricsPublishSeconds')) "runner metrics publish interval is bounded"
+  Assert-True ($setupText.Contains('Update-RunnerMetrics -Force')) "initial and final metrics publish stays explicit"
+  Assert-True ($desktopText.Contains('GIT_TERMINAL_PROMPT')) "public Blender MCP clone disables interactive prompts"
+  Assert-True ($desktopText.Contains('GCM_INTERACTIVE')) "public Blender MCP clone disables Git Credential Manager prompts"
+  Assert-True ($desktopText.Contains('credential.helper=')) "public Blender MCP clone clears git credential helpers"
+  foreach ($credSource in @('gitconfig','git-credentials','ssh','gh-config','git-config')) {
+    Assert-True ($setupText.Contains('Name = "' + $credSource + '"')) "persistent archive keeps the '$credSource' credential source"
+  }
+  Assert-True ($setupText.Contains('Windows Credential Manager tidak')) "setup documents why Windows Credential Manager is not archived"
+  Assert-True ($setupText.Contains('kept newer local')) "credential restore does not overwrite newer local configuration"
+  Assert-True ($setupText.Contains('credential file')) "corrupted credential restore does not abort other data"
+  Assert-True ($setupText.Contains('other data is preserved')) "corrupted credential folder restore does not abort other data"
 }
 
 # ---------------------------------------------------------------------------

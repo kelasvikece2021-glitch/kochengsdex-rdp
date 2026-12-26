@@ -1,5 +1,33 @@
 # Changelog
 
+## v3.5.0 - GitHub account protection
+
+- Public Blender MCP and addon clones now run with `GIT_TERMINAL_PROMPT=0`,
+  `GCM_INTERACTIVE=never` and `-c credential.helper=`, so they never use or
+  prompt for the desktop user's GitHub credentials.
+- Runner metrics commits are throttled to one publish per 15 minutes, and git
+  push stops retrying when GitHub reports a rate limit or permission error.
+- GitHub API rate-limit detection now also covers secondary-rate-limit
+  responses and documentation links; existing retry-after/exponential backoff
+  pauses requests until the allowed time.
+- Provisioning keeps user Git config, SSH keys, `gh` config and Windows
+  Credential Manager untouched.
+- The panel persistent archive now includes `.gitconfig`, `.git-credentials`,
+  `.ssh/`, `.config/git/` and `%APPDATA%\GitHub CLI\` for the owning user.
+  Restore keeps newer local files and never deletes other user data when one
+  credential file fails. Windows Credential Manager remains DPAPI-bound to
+  the ephemeral runner and is documented as re-authenticate-per-session.
+
+## v3.4.0 - Blender-only provisioning rollback
+
+- Provisioning now installs and verifies only Blender 5.3 and Blender MCP
+  (`vinhelysia/blender-mcp` in `C:\blender-mcp-client`, Blender Lab MCP
+  extension, Python `mcp`).
+- Removed automatic OpenCode, Codex CLI, MarkItDown and Sculta install or
+  configuration from provisioning scripts, first-boot flow and status UI.
+- Retained the read-only `blender_get_objects_summary` verification so MCP
+  must connect to Blender without changing the scene.
+
 ## v3.3.0 - Two-phase npm install (ignore-scripts + per-package rebuild)
 
 - Root cause of `npm ci gagal dengan exit code 1` for projects containing

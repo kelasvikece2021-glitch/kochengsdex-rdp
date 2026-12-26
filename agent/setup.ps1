@@ -112,6 +112,10 @@ $script:FrpcReady = $false
 $script:BotAgentProcess = $null
 $script:BotAgentStartedAt = $null
 $script:BotAgentRestartDelaySec = 5
+$script:LastMetricsPublish = $null
+# Runner metrics are real monitoring data, but publishing every
+# persistent sync would create noisy GitHub commits. Throttle updates.
+$MetricsPublishSeconds = 900
 
 function Write-Step($message) {
   Write-Host ""
@@ -139,10 +143,18 @@ function Push-RepoChanges {
   git commit -m $Message | Out-Host
   $pushed = $false
   for ($attempt = 1; $attempt -le 3; $attempt++) {
-    git push 2>&1 | ForEach-Object { Write-Host "    $_" }
-    if ($LASTEXITCODE -eq 0) { $pushed = $true; break }
+    $pushOutput = & git push 2>&1
+    $pushExit = $LASTEXITCODE
+    $pushText = ($pushOutput | Out-String)
+    $pushOutput | ForEach-Object { Write-Host "    $_" }
+    if ($pushExit -eq 0) { $pushed = $true; break }
+    if ($pushText -match '(?i)rate limit|secondary rate|HTTP 429|HTTP 403|Retry-After|abuse detection') {
+      Write-Skip "GitHub rejected the push temporarily (rate limit or permission); publishing is postponed."
+      break
+    }
     Start-Sleep -Seconds (5 * $attempt)
-    git pull --rebase --autostash 2>&1 | ForEach-Object { Write-Host "    $_" }
+    $pullOutput = & git pull --rebase --autostash 2>&1
+    $pullOutput | ForEach-Object { Write-Host "    $_" }
   }
   return $pushed
 }
@@ -150,6 +162,9 @@ function Push-RepoChanges {
 function Get-PersistentSources {
   # Semua folder profil penting pengguna ikut tersimpan — termasuk Downloads
   # (folder yang paling sering dipakai menyimpan file hasil unduhan/kerja).
+  # Konfigurasi Git/SSH/gh ikut dipersistensi agar login manual pengguna
+  # bertahan saat sesi RDP baru dibuat. Windows Credential Manager tidak
+  # disertakan karena terikat DPAPI mesin runner yang ephemeral.
   return @(
     @{ Name = "kochengsdex-data"; Path = "C:\KochengsdexData" },
     @{ Name = "desktop"; Path = "C:\Users\$user\Desktop" },
@@ -157,7 +172,12 @@ function Get-PersistentSources {
     @{ Name = "downloads"; Path = "C:\Users\$user\Downloads" },
     @{ Name = "pictures"; Path = "C:\Users\$user\Pictures" },
     @{ Name = "music"; Path = "C:\Users\$user\Music" },
-    @{ Name = "videos"; Path = "C:\Users\$user\Videos" }
+    @{ Name = "videos"; Path = "C:\Users\$user\Videos" },
+    @{ Name = "gitconfig"; Path = "C:\Users\$user\.gitconfig"; File = $true },
+    @{ Name = "git-credentials"; Path = "C:\Users\$user\.git-credentials"; File = $true },
+    @{ Name = "ssh"; Path = "C:\Users\$user\.ssh" },
+    @{ Name = "gh-config"; Path = "C:\Users\$user\AppData\Roaming\GitHub CLI" },
+    @{ Name = "git-config"; Path = "C:\Users\$user\.config\git" }
   )
 }
 
@@ -223,6 +243,18 @@ function Get-PersistentFingerprint {
     $count = 0
     $latestTicks = [long]0
     foreach ($source in (Get-PersistentSources)) {
+      if ($source.File) {
+        try {
+          if (Test-Path -LiteralPath $source.Path -PathType Leaf) {
+            $file = [System.IO.FileInfo]::new($source.Path)
+            if (-not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              $count++
+              if ($file.LastWriteTimeUtc.Ticks -gt $latestTicks) { $latestTicks = $file.LastWriteTimeUtc.Ticks }
+            }
+          }
+        } catch { }
+        continue
+      }
       # npm-cache & browser-cache dikecualikan dari fingerprint: keduanya
       # berubah setiap detik selama instalasi berjalan (unduh tarball /
       # browser binary). Tanpa pengecualian ini loop sesi akan memicu
@@ -338,6 +370,9 @@ function Test-PersistentRegenerable {
 
 function Test-PersistentImportant {
   param([string]$SourceName, [string]$Relative)
+  # Kredensial dan konfigurasi login pengguna tidak boleh kalah dari file
+  # biasa saat batas ukuran/jumlah snapshot tercapai.
+  if ($SourceName -in @("gitconfig", "git-credentials", "ssh", "gh-config", "git-config")) { return $true }
   # Tier 1: state runtime bot (sesi/auth/db di dalam bot-project) tidak
   # boleh kalah dari file biasa hanya karena ukurannya lebih besar.
   # Salinan project bot di panel tetap sumber kebenaran kode; yang
@@ -417,6 +452,20 @@ function Sync-PersistentData {
     $candidates = New-Object System.Collections.Generic.List[object]
     $anySourceExists = $false
     foreach ($source in (Get-PersistentSources)) {
+      if ($source.File) {
+        if (-not (Test-Path -LiteralPath $source.Path -PathType Leaf)) { continue }
+        $anySourceExists = $true
+        if ($botOnly) { continue }
+        $file = [System.IO.FileInfo]::new($source.Path)
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $candidates.Add([PSCustomObject]@{
+          FullName = $file.FullName; Length = [long]$file.Length
+          Source = $source.Name; Relative = $file.Name
+          Important = $true
+          Bot = $false
+        })
+        continue
+      }
       if (-not (Test-Path -LiteralPath $source.Path)) { continue }
       $anySourceExists = $true
       foreach ($file in (Get-PersistentFilesResilient -Path $source.Path -RequireBot:($source.Name -eq 'kochengsdex-data'))) {
@@ -1214,7 +1263,12 @@ function Get-RunnerMetrics {
 }
 
 function Update-RunnerMetrics {
+  param([switch]$Force)
+  if (-not $Force -and $script:LastMetricsPublish -and ((Get-Date) - $script:LastMetricsPublish).TotalSeconds -lt $MetricsPublishSeconds) {
+    return
+  }
   try {
+    $script:LastMetricsPublish = Get-Date
     $metrics = Get-RunnerMetrics
     $metricsJson = $metrics | ConvertTo-Json
     [System.IO.File]::WriteAllText(
@@ -1224,7 +1278,11 @@ function Update-RunnerMetrics {
     )
     Set-Location $RepoRoot
     git add metrics.json
-    Push-RepoChanges "${BrandName}: runner metrics" | Out-Null
+    $published = Push-RepoChanges "${BrandName}: runner metrics"
+    if (-not $published) {
+      Write-Skip "runner metrics were not pushed; next attempt is throttled."
+      return
+    }
     Write-Ok "runner metrics published"
   } catch {
     Write-Skip "runner metrics could not be published: $($_.Exception.Message)"
@@ -1338,6 +1396,31 @@ function Restore-PersistentData {
     foreach ($source in (Get-PersistentSources)) {
       $saved = Join-Path $restoreSourceRoot $source.Name
       if (-not (Test-Path -LiteralPath $saved)) { continue }
+      if ($source.File) {
+        $savedFile = Join-Path $saved ([System.IO.Path]::GetFileName($source.Path))
+        if (-not (Test-Path -LiteralPath $savedFile -PathType Leaf)) { continue }
+        try {
+          $target = $source.Path
+          $parent = Split-Path -Parent $target
+          if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+          }
+          $savedInfo = [System.IO.FileInfo]::new($savedFile)
+          $targetInfo = if (Test-Path -LiteralPath $target -PathType Leaf) { [System.IO.FileInfo]::new($target) } else { $null }
+          if ($null -eq $targetInfo -or $savedInfo.LastWriteTimeUtc -gt $targetInfo.LastWriteTimeUtc) {
+            Copy-Item -LiteralPath $savedFile -Destination $target -Force -ErrorAction Stop
+            $script:PersistentRestoredFiles += 1
+            $script:PersistentRestoredBytes += [long]$savedInfo.Length
+            Write-Ok "restored $($source.Name): 1 file(s)"
+          } else {
+            Write-Skip "kept newer local $($source.Name) configuration."
+          }
+        } catch {
+          # Kredensial rusak tidak boleh menggagalkan restore data lain.
+          Write-Host "    WARNING: credential file $($source.Name) could not be restored: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+        continue
+      }
       if (-not (Test-Path -LiteralPath $source.Path)) {
         New-Item -ItemType Directory -Path $source.Path -Force | Out-Null
       }
@@ -1345,9 +1428,17 @@ function Restore-PersistentData {
       # dari arsip panel; Kocheng Runner tetap mengunduh kode project terbaru
       # dari panel saat Deploy dan mempertahankan state ini melewati deploy.
       $extraArgs = @()
+      $isCredentialSource = $source.Name -in @("ssh", "gh-config", "git-config")
       if ($source.Name -eq "kochengsdex-data") { $extraArgs = @("/XO", "/XJ", "/XD", "node_modules", ".venv") }
+      elseif ($isCredentialSource) { $extraArgs = @("/XO", "/XJ") }
       & robocopy.exe $saved $source.Path /E /R:1 /W:1 /NFL /NDL /NJH /NJS @extraArgs | Out-Null
-      if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($source.Name) with exit code $LASTEXITCODE" }
+      if ($LASTEXITCODE -ge 8) {
+        if ($isCredentialSource) {
+          Write-Host "    WARNING: credential folder $($source.Name) could not be restored; other data is preserved." -ForegroundColor Yellow
+          continue
+        }
+        throw "robocopy failed for $($source.Name) with exit code $LASTEXITCODE"
+      }
       # Walk .NET tahan-error yang sama dengan fingerprint/snapshot:
       # Get-ChildItem rekursif dapat melempar "The system cannot find the
       # file specified" pada junction/reparse rusak di dalam data tersimpan.
@@ -1744,10 +1835,10 @@ Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
   }
 }
 
-# Provision scripts/blender and AI tools under the desktop account before exposing the RDP tunnel or publishing connection.json.
+# Provision Blender and Blender MCP under the desktop account before exposing the RDP tunnel or publishing connection.json.
 $aiRequired = Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\scripts\ai\required')
 if ($aiRequired) {
-  Write-Step "Installing AI Development Desktop (Blender, Codex, MarkItDown and OpenCode)"
+  Write-Step "Installing Blender 5.3 and Blender MCP"
   & (Join-Path $PSScriptRoot '..\scripts\ai\provision.ps1') -DesktopUser $user -DesktopPassword $secure
 } else {
   try { & (Join-Path $PSScriptRoot '..\scripts\blender\install.ps1') -DesktopUser $user }
@@ -1946,7 +2037,7 @@ Write-Step "Desktop is live for $minutes minutes"
 # file yang baru dibuat tetap tersimpan walaupun sesi segera di-STOP —
 # tidak lagi bergantung pada snapshot berkala semata.
 Sync-PersistentData
-Update-RunnerMetrics
+Update-RunnerMetrics -Force
 $lastPersistentSync = $script:PersistentLastSync
 if ($null -eq $lastPersistentSync) { $lastPersistentSync = Get-Date }
 $lastAliveMinute = -1
@@ -2018,6 +2109,6 @@ while ($true) {
 # secara wajar; cancel mendadak oleh GitHub tidak menjamin langkah ini).
 Stop-KochRunner
 Sync-PersistentData
-Update-RunnerMetrics
+Update-RunnerMetrics -Force
 Stop-FrpcTunnel
 Write-Step "Session finished. The Kochengsdex desktop is shutting down."

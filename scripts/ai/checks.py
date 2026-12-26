@@ -1,4 +1,4 @@
-"""End-to-end checks against disposable documents and an unsaved Blender scene."""
+"""End-to-end checks against an unsaved Blender scene."""
 import asyncio
 import json
 import os
@@ -6,46 +6,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import tempfile
 import time
-
-
-def documents(stage):
-    from markitdown import MarkItDown
-    from docx import Document
-    from openpyxl import Workbook
-    from pptx import Presentation
-    from reportlab.pdfgen.canvas import Canvas
-    marker = 'KochengVerification'
-    converter = MarkItDown(enable_plugins=False)
-    with tempfile.TemporaryDirectory() as tmp:
-        for suffix in ('txt', 'pdf', 'docx', 'xlsx', 'pptx', 'html'):
-            stage(suffix)
-            path = Path(tmp) / ('probe.' + suffix)
-            if suffix == 'pdf':
-                pdf = Canvas(str(path))
-                pdf.drawString(50, 700, marker)
-                pdf.save()
-            elif suffix == 'docx':
-                doc = Document()
-                doc.add_paragraph(marker)
-                doc.save(path)
-            elif suffix == 'xlsx':
-                book = Workbook()
-                book.active['A1'] = marker
-                book.save(path)
-            elif suffix == 'pptx':
-                slides = Presentation()
-                slides.slides.add_slide(slides.slide_layouts[0]).shapes.title.text = marker
-                slides.save(path)
-            else:
-                path.write_text(marker if suffix == 'txt' else f'<p>{marker}</p>')
-            if marker not in converter.convert(str(path)).text_content:
-                raise ValueError(suffix)
-            if suffix == 'txt':
-                text = subprocess.check_output(['markitdown', str(path)], timeout=60)
-                if marker.encode() not in text:
-                    raise ValueError('CLI')
 
 
 async def summary(server, stage):

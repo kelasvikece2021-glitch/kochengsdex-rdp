@@ -4,13 +4,12 @@ param([string]$DesktopUser, [securestring]$DesktopPassword)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $tools = Join-Path $env:ProgramFiles 'Kochengsdex\Blender Tools'
-$cli = Join-Path $env:ProgramFiles 'Kochengsdex\CLI'
 $account = "$env:COMPUTERNAME\$DesktopUser"
 $sid = (Get-LocalUser -Name $DesktopUser).SID.Value
 $work = Join-Path $env:ProgramData "Kochengsdex\AI-$sid"
 $taskName = 'Kochengsdex-AI-Setup'
 $mutex = [Threading.Mutex]::new($false, 'Global\KochengsdexAISetup')
-if (!$mutex.WaitOne(0)) { throw 'Another AI setup is in progress.' }
+if (!$mutex.WaitOne(0)) { throw 'Another Blender setup is in progress.' }
 
 function Send-Report($Report) {
     $body = @{report=$Report} | ConvertTo-Json -Depth 5 -Compress
@@ -20,7 +19,7 @@ function Send-Report($Report) {
                 -Headers @{'X-Agent-Token'=$PersistentAgentToken} -Body $body -ContentType 'application/json' `
                 -MaximumRedirection 0 -TimeoutSec 15
         } catch {
-            if ($i -eq 3) { throw 'AI Desktop: panel rejected or did not receive status.' }
+            if ($i -eq 3) { throw 'Blender Desktop: panel rejected or did not receive status.' }
             Start-Sleep -Seconds 5
         }
     }
@@ -29,14 +28,12 @@ function Send-Report($Report) {
 function Initialize-Tools {
     $script:failure = 'runtime'
     $script:python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
-    $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
-    $npm = (Get-Command npm.cmd -CommandType Application | Select-Object -First 1).Source
-    $dirs = @((Split-Path $python), (Join-Path (Split-Path $python) 'Scripts'), (Split-Path $node), (Split-Path $npm), $cli)
+    $dirs = @((Split-Path $script:python), (Join-Path (Split-Path $script:python) 'Scripts'))
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $path = (($dirs + ($machine -split ';')) | Where-Object { $_ } | Select-Object -Unique) -join ';'
     if ($path -ne $machine) { [Environment]::SetEnvironmentVariable('Path', $path, 'Machine') }
     $env:Path = "$path;$env:Path"
-    New-Item -ItemType Directory -Force -Path $cli,$work | Out-Null
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
     foreach ($dir in @($work,'C:\blender-mcp-client')) {
         if ($dir -ne $work -and (Test-Path -LiteralPath $dir)) { continue }
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -49,22 +46,6 @@ function Initialize-Tools {
     [IO.File]::WriteAllText((Join-Path $tools 'machine-path.txt'), $path)
     foreach ($file in 'desktop.py','checks.py','enable.py') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $tools -Force
-    }
-    $script:stage = 'codex'
-    $installed = Join-Path $cli 'codex.cmd'
-    if (!(Test-Path $installed) -or !(Test-Path (Join-Path $cli 'node_modules\@openai\codex\bin\codex.js'))) {
-        # Do not pass runner secrets or the checkout's Git credentials to npm.
-        $info = [Diagnostics.ProcessStartInfo]::new($env:ComSpec)
-        $info.UseShellExecute = $false
-        $info.WorkingDirectory = $cli
-        $info.Environment.Clear()
-        foreach ($key in 'SystemRoot','WINDIR','Path','PATHEXT','TEMP','TMP','ComSpec','ProgramFiles','ProgramData','USERPROFILE','APPDATA','LOCALAPPDATA') {
-            $info.Environment[$key] = [Environment]::GetEnvironmentVariable($key)
-        }
-        $info.Arguments = '/d /s /c ""' + $npm + '" install -g @openai/codex@0.180.0 --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "' + $cli + '""'
-        $p = [Diagnostics.Process]::Start($info)
-        if (!$p.WaitForExit(360000)) { $p.Kill($true); $script:failure='timeout'; throw 'npm timed out' }
-        if ($p.ExitCode -ne 0) { throw 'npm failed' }
     }
 }
 
@@ -108,7 +89,7 @@ function Install-Desktop([int]$Attempt) {
         }
         $script:failure = 'timeout'
     } catch {
-        Write-Warning "AI Desktop: $script:stage / $script:failure (line $($_.InvocationInfo.ScriptLineNumber))"
+        Write-Warning "Blender Desktop: $script:stage / $script:failure (line $($_.InvocationInfo.ScriptLineNumber))"
     } finally {
         if ($registered) {
             Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
@@ -119,7 +100,7 @@ function Install-Desktop([int]$Attempt) {
 }
 
 try {
-    if (!$PersistentApiReady -or $PersistentPanelUrl -notmatch '^https://') { throw 'AI Desktop requires an HTTPS agent endpoint.' }
+    if (!$PersistentApiReady -or $PersistentPanelUrl -notmatch '^https://') { throw 'Blender Desktop requires an HTTPS agent endpoint.' }
     $reply = Send-Report $null
     while ($true) {
         $attempt = [int]$reply.attempt
@@ -127,17 +108,17 @@ try {
         $result = Install-Desktop $attempt
         if ($result.done) {
             try {
-                & (Join-Path $PSScriptRoot '..\scripts\blender\install.ps1') -DesktopUser $DesktopUser | Out-Null
+                & (Join-Path $PSScriptRoot '..\blender\install.ps1') -DesktopUser $DesktopUser | Out-Null
             } catch {
                 Write-Warning 'Blender logon preparation task could not be registered; binaries remain usable.'
             }
         }
         $reply = Send-Report $result
         if ($result.done -and $reply.state -eq 'ready') { break }
-        Write-Warning 'AI Desktop failed. Retry from the panel within 10 minutes.'
+        Write-Warning 'Blender Desktop failed. Retry from the panel within 10 minutes.'
         $until = [datetime]::UtcNow.AddMinutes(10)
         while ($reply.attempt -eq $attempt) {
-            if ([datetime]::UtcNow -gt $until) { throw 'AI installation failed; retry window expired.' }
+            if ([datetime]::UtcNow -gt $until) { throw 'Blender installation failed; retry window expired.' }
             Start-Sleep -Seconds 8
             $reply = Send-Report $null
         }
